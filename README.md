@@ -35,9 +35,10 @@ reference-relative error score, not a percent of pixels that match.
 
 ## LLM description similarity
 
-Install the optional dependency with `pip install 'sd-instruments[llm]'` and
-configure the vision and embedding model IDs supported by the
-[llm package](https://llm.datasette.io/):
+From `sd-instruments`, run `uv pip install ../../llm '.[llm]'` in the
+active SD environment with [llm](https://github.com/ventugol-adrien/llm)
+checked out alongside `sd`. Use this local package, not the unrelated PyPI
+project. Configure llama-server presets for image input and `/v1/embeddings`:
 
 ```sh
 export SD_INSTRUMENTS_LLM_VISION_MODEL=your-vision-model
@@ -55,8 +56,8 @@ The scorer asks the vision model to describe each image with the same prompt and
 seed, embeds those descriptions with the configured embedding model, then
 returns cosine similarities. Scores range from -1 to 1; higher scores indicate
 more semantically similar descriptions. The `llm` package is imported only
-when constructing this scorer. Seed support depends on the selected model and
-its `llm` plugin.
+when constructing this scorer. In an async application, use
+`await scorer.score_async(reference, images)` instead of `score`.
 
 ## Timing
 

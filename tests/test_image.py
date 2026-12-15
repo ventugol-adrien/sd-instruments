@@ -1,7 +1,6 @@
-from types import SimpleNamespace
+import sys
 import unittest
-from unittest.mock import Mock, call, patch
-from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import torch
 from PIL import Image
@@ -48,29 +47,11 @@ class DepthMapScorerTests(unittest.TestCase):
 
 class LLMSemanticScorerTests(unittest.TestCase):
     def test_score_uses_same_seed_and_embeds_descriptions(self):
-        vision_model = Mock(
-            prompt=Mock(
-                side_effect=[
-                    Mock(text=Mock(return_value="reference description")),
-                    Mock(text=Mock(return_value="matching description")),
-                    Mock(text=Mock(return_value="different description")),
-                ]
-            )
-        )
-        embedding_model = Mock(
-            embed=Mock(
-                side_effect=[
-                    [1.0, 0.0],
-                    [1.0, 0.0],
-                    [0.0, 1.0],
-                ]
-            )
-        )
-        llm = SimpleNamespace(
-            get_model=Mock(return_value=vision_model),
-            get_embedding_model=Mock(return_value=embedding_model),
-            Attachment=Mock(side_effect=lambda **kwargs: kwargs),
-        )
+        llm = MagicMock()
+        engine = llm.LLMEngine.return_value.__aenter__.return_value
+        descriptions = ["reference", "matching", "different"]
+        engine.generate = AsyncMock(side_effect=descriptions)
+        engine.embed = AsyncMock(side_effect=[[2, 0], [3, 0], [0, 1]])
 
         with (
             patch.dict(
@@ -80,29 +61,29 @@ class LLMSemanticScorerTests(unittest.TestCase):
                     "SD_INSTRUMENTS_LLM_EMBEDDING_MODEL": "embedding",
                 },
             ),
-            patch("sd_instruments.image.import_module", return_value=llm),
+            patch.dict(sys.modules, {"llm": llm}),
         ):
             scorer = LLMSemanticScorer(seed=42)
             scores = scorer.score(
                 Image.new("RGB", (1, 1)),
-                [Image.new("RGB", (1, 1)), Image.new("RGB", (1, 1))],
+                ["a.png", "b.png"],
             )
 
         self.assertEqual(scores, [1.0, 0.0])
-        self.assertEqual(vision_model.prompt.call_count, 3)
-        self.assertTrue(
-            all(
-                prompt.kwargs["options"] == {"seed": 42}
-                for prompt in vision_model.prompt.call_args_list
-            )
+        self.assertEqual(engine.generate.await_count, 3)
+        for request in engine.generate.await_args_list:
+            self.assertEqual(request.kwargs["seed"], 42)
+            self.assertEqual(request.kwargs["model"], "vision")
+        self.assertEqual(engine.generate.await_args.kwargs["files"], ["b.png"])
+        self.assertEqual(
+            engine.embed.await_args_list,
+            [call(text, model="embedding") for text in descriptions],
         )
-        self.assertEqual(embedding_model.embed.call_count, 3)
 
     def test_missing_model_environment_is_reported(self):
-        llm = SimpleNamespace()
         with (
             patch.dict("os.environ", {}, clear=True),
-            patch("sd_instruments.image.import_module", return_value=llm),
+            patch.dict(sys.modules, {"llm": MagicMock()}),
             self.assertRaisesRegex(ValueError, "SD_INSTRUMENTS_LLM_VISION_MODEL"),
         ):
             LLMSemanticScorer()

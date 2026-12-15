@@ -1,9 +1,9 @@
 """CLIP image-to-image cosine similarity. Higher scores indicate closer images."""
 
-from importlib import import_module
-from io import BytesIO
+import asyncio
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import torch
 from PIL import Image
@@ -119,7 +119,7 @@ class LLMSemanticScorer(
 
     def __init__(self, seed: int = 0) -> None:
         try:
-            llm = import_module("llm")
+            from llm import LLMEngine
         except ModuleNotFoundError as error:
             if error.name != "llm":
                 raise
@@ -137,36 +137,37 @@ class LLMSemanticScorer(
             )
 
         self.seed = seed
-        self.vision_model = llm.get_model(vision_model_id)
-        self.embedding_model = llm.get_embedding_model(embedding_model_id)
-        self.attachment_type = llm.Attachment
-
-    def _describe(self, source: ImageSource) -> str:
-        if isinstance(source, Image.Image):
-            image = source.convert("RGB")
-            with BytesIO() as buffer:
-                image.save(buffer, format="PNG")
-                attachment = self.attachment_type(
-                    content=buffer.getvalue(), type="image/png"
-                )
-        else:
-            attachment = self.attachment_type(path=str(source))
-
-        response = self.vision_model.prompt(
-            "Describe the visible contents of this image.",
-            attachments=[attachment],
-            options={"seed": self.seed},
-        )
-        return response.text()
-
-    def _embed(self, text: str) -> torch.Tensor:
-        return torch.tensor(self.embedding_model.embed(text), dtype=torch.float32)
+        self.vision_model = vision_model_id
+        self.embedding_model = embedding_model_id
+        self._engine_type = LLMEngine
 
     def score(self, reference: ImageSource, images: list[ImageSource]) -> list[float]:
         """Return cosine similarities between seeded descriptions of the images."""
-        reference_embedding = F.normalize(self._embed(self._describe(reference)), dim=0)
-        scores: list[float] = []
-        for image in images:
-            candidate_embedding = F.normalize(self._embed(self._describe(image)), dim=0)
-            scores.append((reference_embedding @ candidate_embedding).item())
-        return scores
+        return asyncio.run(self.score_async(reference, images))
+
+    async def score_async(
+        self, reference: ImageSource, images: list[ImageSource]
+    ) -> list[float]:
+        async with self._engine_type() as engine:
+            async def describe(path: str | Path) -> str:
+                return await engine.generate(
+                    "Describe the visible contents of this image.",
+                    files=[path], model=self.vision_model, seed=self.seed, schema="",
+                )
+
+            descriptions = []
+            for source in [reference, *images]:
+                if isinstance(source, Image.Image):
+                    with NamedTemporaryFile(suffix=".png") as file:
+                        source.convert("RGB").save(file, format="PNG")
+                        file.flush()
+                        descriptions.append(await describe(file.name))
+                else:
+                    descriptions.append(await describe(source))
+
+            vectors = [
+                await engine.embed(text, model=self.embedding_model)
+                for text in descriptions
+            ]
+            embeddings = F.normalize(torch.tensor(vectors, dtype=torch.float32), dim=1)
+            return (embeddings[1:] @ embeddings[0]).tolist()
