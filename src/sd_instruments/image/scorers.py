@@ -1,13 +1,14 @@
-"""Image similarity and detail measurements."""
+"""Single-image measurements and embeddings."""
 
 from __future__ import annotations
 
 import asyncio
 import os
-from dataclasses import dataclass
+from abc import ABC, abstractmethod
+from dataclasses import astuple, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 from PIL import Image
@@ -19,15 +20,20 @@ DEFAULT_CLIP_MODEL = "openai/clip-vit-large-patch14"
 type ImageSource = Image.Image | str | Path
 
 
-class BaseScorer[**P, T]:
-    """Abstract base class for image scorers.
+class BaseScorer[T](ABC):
+    """Extract one representation from each image, without comparing images."""
 
-    P: Parameter specification for the score method.
-    T: Return type of the score method.
-    """
+    command: ClassVar[str]
 
-    def score(self, *args: P.args, **kwargs: P.kwargs) -> T:
+    @abstractmethod
+    def score(self, image: ImageSource) -> T:
         raise NotImplementedError
+
+    def score_many(self, *images: ImageSource) -> list[T]:
+        return [self.score(image) for image in images]
+
+    def display_score(self, value: T) -> None:
+        print(value)
 
 
 @dataclass(frozen=True)
@@ -38,8 +44,11 @@ class DetailMetrics:
     contrast: float
 
 
-class DetailScorer(BaseScorer[[ImageSource], DetailMetrics]):
+class DetailScorer(BaseScorer[DetailMetrics]):
     """Measure native-resolution detail on 8-bit grayscale pixels."""
+
+    command = "detail"
+    labels = ("Edge strength", "Laplacian variance", "Fine-scale variation", "Contrast")
 
     def score(self, image: ImageSource) -> DetailMetrics:
         if isinstance(image, Image.Image):
@@ -53,8 +62,10 @@ class DetailScorer(BaseScorer[[ImageSource], DetailMetrics]):
         pixels = np.asarray(gray, dtype=np.float64)
         dy, dx = np.gradient(pixels)
         laplacian = (
-            pixels[:-2, 1:-1] + pixels[2:, 1:-1]
-            + pixels[1:-1, :-2] + pixels[1:-1, 2:]
+            pixels[:-2, 1:-1]
+            + pixels[2:, 1:-1]
+            + pixels[1:-1, :-2]
+            + pixels[1:-1, 2:]
             - 4 * pixels[1:-1, 1:-1]
         )
         return DetailMetrics(
@@ -64,9 +75,17 @@ class DetailScorer(BaseScorer[[ImageSource], DetailMetrics]):
             contrast=pixels.std().item(),
         )
 
+    def display_score(self, value: DetailMetrics) -> None:
+        print(f"{'Metric':<22}  {'Value':>10}")
+        print("-" * 34)
+        for label, number in zip(self.labels, astuple(value), strict=True):
+            print(f"{label:<22}  {number:>10,.2f}")
 
-class ClipScorer(BaseScorer[["torch.Tensor", list[ImageSource]], list[float]]):
-    """Reuse one CLIP model across comparisons and reference embeddings."""
+
+class ClipScorer(BaseScorer["torch.Tensor"]):
+    """Extract a normalized CLIP image embedding."""
+
+    command = "clip"
 
     def __init__(
         self, model_name: str | Path = DEFAULT_CLIP_MODEL, device: str = "auto"
@@ -104,16 +123,13 @@ class ClipScorer(BaseScorer[["torch.Tensor", list[ImageSource]], list[float]]):
                 features = features.pooler_output
             return F.normalize(features, dim=-1)[0]
 
-    def score(self, reference: torch.Tensor, images: list[ImageSource]) -> list[float]:
-        """Score each candidate image against one normalized reference embedding."""
-        return [(reference @ self.embed(image)).item() for image in images]
+    def score(self, image: ImageSource) -> torch.Tensor:
+        return self.embed(image)
 
 
 def _load_depth_map(source: ImageSource) -> np.ndarray:
     def as_array(image: Image.Image) -> np.ndarray:
-        if image.mode not in {"1", "L", "I", "F"} and not image.mode.startswith(
-            "I;16"
-        ):
+        if image.mode not in {"1", "L", "I", "F"} and not image.mode.startswith("I;16"):
             raise ValueError(
                 f"Depth maps must be single-channel images, got mode {image.mode!r}"
             )
@@ -125,42 +141,19 @@ def _load_depth_map(source: ImageSource) -> np.ndarray:
         return as_array(image)
 
 
-class DepthMapScorer(
-    BaseScorer[[ImageSource, list[ImageSource]], list[float]]
-):
-    """Compare single-channel depth maps using reference-relative MAE."""
+class DepthMapScorer(BaseScorer[np.ndarray]):
+    """Read a single-channel depth map as floating-point samples."""
 
-    def score(
-        self, reference: ImageSource, images: list[ImageSource]
-    ) -> list[float]:
-        """Return 0-100 similarities normalized by the reference's mean magnitude."""
-        reference_map = _load_depth_map(reference)
-        reference_scale = np.abs(reference_map).mean().item()
-        scores: list[float] = []
+    command = "depth"
 
-        for image in images:
-            candidate_map = _load_depth_map(image)
-            if candidate_map.shape != reference_map.shape:
-                raise ValueError(
-                    "Depth map dimensions must match: "
-                    f"reference is {tuple(reference_map.shape)}, "
-                    f"candidate is {tuple(candidate_map.shape)}"
-                )
-
-            error = np.abs(reference_map - candidate_map).mean().item()
-            if reference_scale == 0:
-                similarity = 100.0 if error == 0 else 0.0
-            else:
-                similarity = max(0.0, 100.0 * (1.0 - error / reference_scale))
-            scores.append(similarity)
-
-        return scores
+    def score(self, image: ImageSource) -> np.ndarray:
+        return _load_depth_map(image)
 
 
-class LLMSemanticScorer(
-    BaseScorer[[ImageSource, list[ImageSource]], list[float]]
-):
-    """Compare image descriptions generated and embedded through the llm package."""
+class LLMSemanticScorer(BaseScorer[np.ndarray]):
+    """Embed a seeded image description using the llm package."""
+
+    command = "llm"
 
     def __init__(self, seed: int = 0) -> None:
         try:
@@ -186,22 +179,31 @@ class LLMSemanticScorer(
         self.embedding_model = embedding_model_id
         self._engine_type = LLMEngine
 
-    def score(self, reference: ImageSource, images: list[ImageSource]) -> list[float]:
-        """Return cosine similarities between seeded descriptions of the images."""
-        return asyncio.run(self.score_async(reference, images))
+    def score(self, image: ImageSource) -> np.ndarray:
+        return self.score_many(image)[0]
 
-    async def score_async(
-        self, reference: ImageSource, images: list[ImageSource]
-    ) -> list[float]:
+    def score_many(self, *images: ImageSource) -> list[np.ndarray]:
+        return asyncio.run(self.score_many_async(*images))
+
+    async def score_async(self, image: ImageSource) -> np.ndarray:
+        return (await self.score_many_async(image))[0]
+
+    async def score_many_async(self, *images: ImageSource) -> list[np.ndarray]:
+        if not images:
+            return []
         async with self._engine_type() as engine:
+
             async def describe(path: str | Path) -> str:
                 return await engine.generate(
                     "Describe the visible contents of this image.",
-                    files=[path], model=self.vision_model, seed=self.seed, schema="",
+                    files=[path],
+                    model=self.vision_model,
+                    seed=self.seed,
+                    schema="",
                 )
 
             descriptions = []
-            for source in [reference, *images]:
+            for source in images:
                 if isinstance(source, Image.Image):
                     with NamedTemporaryFile(suffix=".png") as file:
                         source.convert("RGB").save(file, format="PNG")
@@ -217,4 +219,4 @@ class LLMSemanticScorer(
             embeddings = np.asarray(vectors, dtype=np.float32)
             norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
             embeddings = embeddings / np.maximum(norms, 1e-12)
-            return (embeddings[1:] @ embeddings[0]).tolist()
+            return list(embeddings)

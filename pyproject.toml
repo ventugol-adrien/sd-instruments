@@ -1,6 +1,6 @@
 [project]
 name = "sd-instruments"
-version = "0.2.1"
+version = "0.3.0"
 description = "Add your description here"
 readme = "README.md"
 authors = [{ name = "Adrien Ventugol", email = "ventugol.adrien@gmail.com" }]
@@ -8,7 +8,7 @@ requires-python = ">=3.12"
 dependencies = ["pillow>=10", "numpy>=1.26,<3"]
 
 [project.optional-dependencies]
-llm = ["llm @ https://github.com/ventugol-adrien/llm/releases/download/v0.3.0/llm-0.3.0-py3-none-any.whl"]
+llm = ["llm @ https://github.com/ventugol-adrien/llm/releases/download/v0.4.0/llm-0.4.0-py3-none-any.whl"]
 cuda = [
     "torch==2.9.1+cu128",
     "torchvision==0.24.1+cu128",
@@ -36,7 +36,9 @@ url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
 [project.scripts]
-sd-instruments = "sd_instruments:main"
+score = "sd_instruments.cli:score"
+compare = "sd_instruments.cli:compare"
+rank = "sd_instruments.cli:rank"
 
 [build-system]
 requires = ["uv_build>=0.10.8,<0.11.0"]

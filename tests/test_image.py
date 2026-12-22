@@ -9,8 +9,71 @@ from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 import numpy as np
 from PIL import Image
 
-from sd_instruments import main
-from sd_instruments.image import ClipScorer, DepthMapScorer, DetailScorer, LLMSemanticScorer
+from sd_instruments import image as image_api
+from sd_instruments.cli import compare, rank, score
+from sd_instruments.image import (
+    ClipComparator, ClipScorer, DepthMapComparator, DepthMapScorer, DetailComparator,
+    DetailMetrics, DetailScorer, LLMSemanticComparator, LLMSemanticScorer,
+)
+
+
+class ImageCommandTests(unittest.TestCase):
+    def test_package_exports_and_candidate_order(self):
+        class ExampleScorer(DetailScorer):
+            command = "example"
+
+        class ExampleComparator(DetailComparator):
+            scorer_type = ExampleScorer
+
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(image_api, "SCORERS", (ExampleScorer,)),
+            patch.object(image_api, "COMPARATORS", (ExampleComparator,)),
+        ):
+            ref, far, close = [Path(directory) / f"{name}.png" for name in ("ref", "far", "close")]
+            image = Image.new("L", (5, 5))
+            image.save(ref)
+            image.save(close)
+            image.putpixel((2, 2), 200)
+            image.save(far)
+
+            def run(command, *paths):
+                argv = [command.__name__, "example", *map(str, paths)]
+                with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as output:
+                    command()
+                return output.getvalue()
+
+            self.assertIn("Edge strength", run(score, ref))
+            table = run(compare, ref, far, close)
+            self.assertLess(table.index("far.png"), table.index("close.png"))
+            table = run(rank, ref, far, close)
+            self.assertLess(table.index("close.png"), table.index("far.png"))
+
+
+class DetailComparatorTests(unittest.TestCase):
+    def test_default_scorer_is_per_instance_and_can_be_overridden(self):
+        first = DetailComparator()
+        self.assertIsInstance(first.scorer, DetailScorer)
+        self.assertIsNot(first.scorer, DetailComparator().scorer)
+        self.assertIs(DetailComparator(scorer=first.scorer).scorer, first.scorer)
+
+    def test_rank_preserves_ties_and_scores_reference_once(self):
+        comparator = DetailComparator()
+        baseline = DetailMetrics(10, 100, 5, 50)
+        with patch.object(comparator.scorer, "score", side_effect=[
+            baseline, DetailMetrics(12, 90, 5, 45), baseline, baseline,
+        ]) as measure:
+            results = comparator.rank("ref", "far", "match", "tie")
+        self.assertEqual(measure.call_args_list, [call("ref"), call("far"), call("match"), call("tie")])
+        self.assertEqual([r.image for r in results], ["match", "tie", "far"])
+        self.assertAlmostEqual(results[-1].error, 0.10)
+
+    def test_zero_reference_metrics(self):
+        blank = Image.new("L", (4, 4))
+        textured = blank.copy()
+        textured.putpixel((1, 1), 255)
+        results = DetailComparator().compare(blank, textured, blank)
+        self.assertEqual([r.error for r in results], [1, 0])
 
 
 class DetailScorerTests(unittest.TestCase):
@@ -20,8 +83,8 @@ class DetailScorerTests(unittest.TestCase):
             image = Image.new("L", (4, 3))
             image.putpixel((1, 1), 100)
             image.save(path)
-            with patch.object(sys, "argv", ["sd-instruments", "score", str(path)]), redirect_stdout(StringIO()) as output:
-                main()
+            with patch.object(sys, "argv", ["score", "detail", str(path)]), redirect_stdout(StringIO()) as output:
+                score()
         name, header, _, *rows = output.getvalue().splitlines()
         self.assertEqual(name, path.name)
         self.assertEqual(len(rows), 4)
@@ -59,16 +122,16 @@ class ClipScorerTests(unittest.TestCase):
             with self.assertRaisesRegex(ImportError, "rocm.*cuda"):
                 ClipScorer()
 
-    def test_score_returns_one_score_per_candidate(self):
+    def test_clip_uses_one_embedding_per_image(self):
         scorer = object.__new__(ClipScorer)
         scorer.embed = Mock(
-            side_effect=[np.array([1.0, 0.0]), np.array([0.0, 1.0])]
+            side_effect=[np.array([1.0, 0.0]), np.array([1.0, 0.0]), np.array([0.0, 1.0])]
         )
 
-        scores = scorer.score(np.array([1.0, 0.0]), ["a.png", "b.png"])
+        results = ClipComparator(scorer).compare("ref.png", "a.png", "b.png")
 
-        self.assertEqual(scores, [1.0, 0.0])
-        scorer.embed.assert_has_calls([call("a.png"), call("b.png")])
+        self.assertEqual([result.error for result in results], [0.0, 1.0])
+        self.assertEqual(scorer.embed.call_args_list, [call("ref.png"), call("a.png"), call("b.png")])
 
 
 class DepthMapScorerTests(unittest.TestCase):
@@ -81,18 +144,17 @@ class DepthMapScorerTests(unittest.TestCase):
         very_different = Image.new("F", (2, 1))
         very_different.putdata([2.0, 10.0])
 
-        scores = DepthMapScorer().score(
-            reference, [candidate, identical, very_different]
-        )
+        np.testing.assert_array_equal(DepthMapScorer().score(reference), [[2.0, 4.0]])
+        results = DepthMapComparator().compare(reference, candidate, identical, very_different)
 
-        self.assertEqual(scores, [50.0, 100.0, 0.0])
+        self.assertEqual([result.error for result in results], [0.5, 0.0, 1.0])
 
     def test_score_rejects_mismatched_dimensions(self):
         reference = Image.new("L", (2, 1))
         candidate = Image.new("L", (1, 1))
 
         with self.assertRaisesRegex(ValueError, "dimensions must match"):
-            DepthMapScorer().score(reference, [candidate])
+            DepthMapComparator().compare(reference, candidate)
 
 
 class LLMSemanticScorerTests(unittest.TestCase):
@@ -114,12 +176,13 @@ class LLMSemanticScorerTests(unittest.TestCase):
             patch.dict(sys.modules, {"llm": llm}),
         ):
             scorer = LLMSemanticScorer(seed=42)
-            scores = scorer.score(
+            results = LLMSemanticComparator(scorer).compare(
                 Image.new("RGB", (1, 1)),
-                ["a.png", "b.png"],
+                "a.png", "b.png",
             )
 
-        self.assertEqual(scores, [1.0, 0.0])
+        self.assertEqual([result.error for result in results], [0.0, 1.0])
+        llm.LLMEngine.assert_called_once_with()
         self.assertEqual(engine.generate.await_count, 3)
         for request in engine.generate.await_args_list:
             self.assertEqual(request.kwargs["seed"], 42)

@@ -11,6 +11,40 @@ uv sync --python 3.12 --extra cuda  # NVIDIA CUDA 12.8
 Use the same `--extra` with `uv run` to keep the selected profile active.
 The two profiles are mutually exclusive. Both include Transformers.
 
+## CLI reference
+
+From the `sd-instruments` checkout, select a method after the command.
+`detail` and `depth` need only the default installation.
+
+| Method | `score METHOD IMAGE` | `compare` and `rank` |
+| --- | --- | --- |
+| `detail` | [Four detail measurements](#image-detail) | Mean percentage error, lower is closer |
+| `depth` | Single-channel depth array | Relative depth similarity, higher is closer |
+| `clip` | Normalized image embedding | CLIP cosine similarity, higher is closer |
+| `llm` | Normalized description embedding | Semantic cosine similarity, higher is closer |
+
+```bash
+uv run score detail "my render.png"
+uv run compare detail reference.png euler.png dpmpp_2m.png
+uv run rank detail reference.png ../sd-router/*.png
+uv run compare depth reference_depth.png candidate_depth.png
+uv run --extra rocm rank clip reference.png renders/*.png
+uv run --extra llm compare llm reference.png first.png second.png
+```
+
+`compare METHOD REFERENCE CANDIDATE...` preserves input order.
+`rank METHOD REFERENCE CANDIDATE...` sorts closest first, preserving ties.
+Both require at least one candidate. Append `--help` to list available methods.
+The CLI builds its subcommands from `SCORERS` and `COMPARATORS` exported
+by [image/__init__.py](src/sd_instruments/image/__init__.py).
+Each scorer declares a `command`; comparators use their `scorer_type`'s command.
+
+`compare detail` shows signed differences (candidate minus reference).
+Its mean absolute percentage error weights the four metrics equally. A zero
+reference value contributes 0% for a match and 100% otherwise. A low error
+indicates similar detail and contrast, not necessarily similar subject matter.
+Keep the reference outside the candidate glob to avoid ranking it against itself.
+
 ## GPU timing
 
 ```python
@@ -33,13 +67,12 @@ are stream intervals including possible idle gaps, not kernel-only times.
 Score candidate paths or Pillow images against one reference with CLIP cosine similarity:
 
 ```python
-from sd_instruments.image import ClipScorer
+from sd_instruments.image import ClipComparator, ClipScorer
 
 scorer = ClipScorer(device="cpu")
-reference = scorer.embed("reference.png")
-scores = scorer.score(reference, ["a.png", "b.png"])
-# A one-off comparison still uses a candidate list:
-similarity = scorer.score(reference, ["generated.png"])[0]
+embedding = scorer.score("reference.png")
+results = ClipComparator(scorer).compare("reference.png", "a.png", "b.png")
+similarities = [1 - result.error for result in results]
 ```
 
 Higher scores (toward 1) indicate closer CLIP embeddings, not pixel equality.
@@ -49,22 +82,22 @@ when available, otherwise CPU.
 
 ## Image detail
 
-From the `sd-instruments` checkout, print a table for one image:
-
-```bash
-uv run sd-instruments score /path/to/render.png
-```
-
-With the package installed, use `sd-instruments score render.png` or
-`python -m sd_instruments score render.png`.
+For terminal usage, see the [CLI reference](#cli-reference). In Python:
 
 ```python
-from sd_instruments.image import DetailScorer
+from sd_instruments.image import DetailComparator, DetailScorer
 
 metrics = DetailScorer().score("render.png")  # or a Pillow image
 print(metrics.edge_strength, metrics.laplacian_variance,
       metrics.fine_scale_variation, metrics.contrast)
+
+candidates = ["first.png", "second.png"]
+for result in DetailComparator().rank("reference.png", *candidates):
+    print(result.image, f"{result.error:.2%}")
 ```
+
+Each comparator creates its own scorer from the subclass's `scorer_type`
+unless you provide one explicitly, e.g. `DetailComparator(scorer=DetailScorer())`.
 
 The scorer runs on CPU without downloading weights. It measures mean gradient
 magnitude, variance and mean absolute value of the four-neighbor Laplacian,
@@ -78,10 +111,10 @@ raise these measurements without improving image quality.
 Compare single-channel depth map images with the same dimensions:
 
 ```python
-from sd_instruments.image import DepthMapScorer
+from sd_instruments.image import DepthMapComparator
 
-scorer = DepthMapScorer()
-scores = scorer.score("reference_depth.png", ["candidate_a.png", "candidate_b.png"])
+results = DepthMapComparator().compare("reference_depth.png", "candidate_a.png", "candidate_b.png")
+scores = [100 * (1 - result.error) for result in results]
 ```
 
 Scores range from 0 to 100. The scorer subtracts mean absolute pixel error
@@ -92,7 +125,7 @@ reference-relative error score, not a percent of pixels that match.
 ## LLM description similarity
 
 From `sd-instruments`, run `uv sync --extra llm` to install the pinned
-[llm release](https://github.com/ventugol-adrien/llm/releases/tag/v0.3.0).
+[llm release](https://github.com/ventugol-adrien/llm/releases/tag/v0.4.0).
 No sibling checkout is needed. Basic image scoring does not install `llm`.
 Configure llama-server presets for image input and `/v1/embeddings`:
 
@@ -102,18 +135,20 @@ export SD_INSTRUMENTS_LLM_EMBEDDING_MODEL=your-embedding-model
 ```
 
 ```python
-from sd_instruments.image import LLMSemanticScorer
+from sd_instruments.image import LLMSemanticComparator, LLMSemanticScorer
 
 scorer = LLMSemanticScorer(seed=42)
-scores = scorer.score("reference.png", ["candidate_a.png", "candidate_b.png"])
+results = LLMSemanticComparator(scorer).compare("reference.png", "candidate_a.png", "candidate_b.png")
+scores = [1 - result.error for result in results]
 ```
 
 The scorer asks the vision model to describe each image with the same prompt and
-seed, embeds those descriptions with the configured embedding model, then
-returns cosine similarities. Scores range from -1 to 1; higher scores indicate
+seed and embeds those descriptions with the configured embedding model.
+The comparator uses cosine similarity. Scores range from -1 to 1; higher scores indicate
 more semantically similar descriptions. The `llm` package is imported only
 when constructing this scorer. In an async application, use
-`await scorer.score_async(reference, images)` instead of `score`.
+`await scorer.score_async(image)` or `await scorer.score_many_async(*images)`
+to extract embeddings without starting a nested event loop.
 
 ## Timing
 
