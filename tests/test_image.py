@@ -1,21 +1,71 @@
 import sys
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
-import torch
+import numpy as np
 from PIL import Image
 
-from sd_instruments.image import ClipScorer, DepthMapScorer, LLMSemanticScorer
+from sd_instruments import main
+from sd_instruments.image import ClipScorer, DepthMapScorer, DetailScorer, LLMSemanticScorer
+
+
+class DetailScorerTests(unittest.TestCase):
+    def test_score_cli_prints_aligned_metrics(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "test image.png"
+            image = Image.new("L", (4, 3))
+            image.putpixel((1, 1), 100)
+            image.save(path)
+            with patch.object(sys, "argv", ["sd-instruments", "score", str(path)]), redirect_stdout(StringIO()) as output:
+                main()
+        name, header, _, *rows = output.getvalue().splitlines()
+        self.assertEqual(name, path.name)
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(all(len(row) == len(header) for row in rows))
+        self.assertRegex(rows[1], r"^Laplacian variance\s+62,500\.00$")
+
+    def test_linear_ramp(self):
+        image = Image.new("L", (3, 3))
+        image.putdata([0, 10, 20] * 3)
+        scores = DetailScorer().score(image)
+        self.assertEqual(scores.edge_strength, 10)
+        self.assertEqual(scores.laplacian_variance, 0)
+        self.assertEqual(scores.fine_scale_variation, 0)
+        self.assertAlmostEqual(scores.contrast, (200 / 3) ** 0.5)
+
+    def test_signed_laplacian_from_rgb_file(self):
+        image = Image.new("RGB", (4, 3))
+        image.putpixel((1, 1), (100, 100, 100))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "impulse.png"
+            image.save(path)
+            scores = DetailScorer().score(path)
+        # The two interior pixels have Laplacians -400 and +100.
+        self.assertEqual(scores.laplacian_variance, 62500)
+        self.assertEqual(scores.fine_scale_variation, 250)
+
+    def test_small_image(self):
+        with self.assertRaisesRegex(ValueError, "3x3"):
+            DetailScorer().score(Image.new("L", (4, 2)))
 
 
 class ClipScorerTests(unittest.TestCase):
+    def test_missing_torch_explains_profile_choices(self):
+        with patch.dict(sys.modules, {"torch": None}):
+            with self.assertRaisesRegex(ImportError, "rocm.*cuda"):
+                ClipScorer()
+
     def test_score_returns_one_score_per_candidate(self):
         scorer = object.__new__(ClipScorer)
         scorer.embed = Mock(
-            side_effect=[torch.tensor([1.0, 0.0]), torch.tensor([0.0, 1.0])]
+            side_effect=[np.array([1.0, 0.0]), np.array([0.0, 1.0])]
         )
 
-        scores = scorer.score(torch.tensor([1.0, 0.0]), ["a.png", "b.png"])
+        scores = scorer.score(np.array([1.0, 0.0]), ["a.png", "b.png"])
 
         self.assertEqual(scores, [1.0, 0.0])
         scorer.embed.assert_has_calls([call("a.png"), call("b.png")])

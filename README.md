@@ -1,5 +1,35 @@
 # sd-instruments
 
+The default `uv sync` installs only NumPy and Pillow for detail and depth
+scoring. For CLIP and GPU timing, select **one** backend:
+
+```bash
+uv sync --python 3.12 --extra rocm  # AMD ROCm 7.2
+uv sync --python 3.12 --extra cuda  # NVIDIA CUDA 12.8
+```
+
+Use the same `--extra` with `uv run` to keep the selected profile active.
+The two profiles are mutually exclusive. Both include Transformers.
+
+## GPU timing
+
+```python
+from sd_instruments import GPUProfile, gpu_range
+
+@GPUProfile("render")
+def render(pipe, prompt):
+    with gpu_range("pipeline"):
+        return pipe(prompt)
+```
+
+`GPUProfile` also works as `with GPUProfile("render"):`. Use one CUDA or
+ROCm stream. Ranges outside a profile allocate no events. The final event
+synchronizes once; `report` (default `print`) receives one summary with call
+counts, inclusive `total_ms` and `self_ms` excluding nested ranges. These
+are stream intervals including possible idle gaps, not kernel-only times.
+
+## CLIP similarity
+
 Score candidate paths or Pillow images against one reference with CLIP cosine similarity:
 
 ```python
@@ -16,6 +46,32 @@ Higher scores (toward 1) indicate closer CLIP embeddings, not pixel equality.
 The first use downloads `openai/clip-vit-large-patch14` unless cached. Pass
 `model_name` to use a local CLIP directory. The default device is CUDA/ROCm
 when available, otherwise CPU.
+
+## Image detail
+
+From the `sd-instruments` checkout, print a table for one image:
+
+```bash
+uv run sd-instruments score /path/to/render.png
+```
+
+With the package installed, use `sd-instruments score render.png` or
+`python -m sd_instruments score render.png`.
+
+```python
+from sd_instruments.image import DetailScorer
+
+metrics = DetailScorer().score("render.png")  # or a Pillow image
+print(metrics.edge_strength, metrics.laplacian_variance,
+      metrics.fine_scale_variation, metrics.contrast)
+```
+
+The scorer runs on CPU without downloading weights. It measures mean gradient
+magnitude, variance and mean absolute value of the four-neighbor Laplacian,
+and pixel standard deviation, respectively. It uses 8-bit grayscale at native
+resolution (minimum 3x3), excludes borders for the Laplacian, and uses
+population statistics. Compare like-sized images: noise and sharpening can
+raise these measurements without improving image quality.
 
 ## Depth map similarity
 
@@ -35,8 +91,8 @@ reference-relative error score, not a percent of pixels that match.
 
 ## LLM description similarity
 
-From `sd-instruments`, run `uv pip install ../../llm '.[llm]'` in the
-active SD environment with [llm](https://github.com/ventugol-adrien/llm)
+From `sd-instruments`, run `uv sync --extra llm` with
+[llm](https://github.com/ventugol-adrien/llm)
 checked out alongside `sd`. Use this local package, not the unrelated PyPI
 project. Configure llama-server presets for image input and `/v1/embeddings`:
 
