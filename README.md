@@ -91,10 +91,10 @@ reference-relative error score, not a percent of pixels that match.
 
 ## LLM description similarity
 
-From `sd-instruments`, run `uv sync --extra llm` with
-[llm](https://github.com/ventugol-adrien/llm)
-checked out alongside `sd`. Use this local package, not the unrelated PyPI
-project. Configure llama-server presets for image input and `/v1/embeddings`:
+From `sd-instruments`, run `uv sync --extra llm` to install the pinned
+[llm release](https://github.com/ventugol-adrien/llm/releases/tag/v0.3.0).
+No sibling checkout is needed. Basic image scoring does not install `llm`.
+Configure llama-server presets for image input and `/v1/embeddings`:
 
 ```sh
 export SD_INSTRUMENTS_LLM_VISION_MODEL=your-vision-model

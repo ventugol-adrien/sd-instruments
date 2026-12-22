@@ -1,6 +1,6 @@
 [project]
 name = "sd-instruments"
-version = "0.2.0"
+version = "0.2.1"
 description = "Add your description here"
 readme = "README.md"
 authors = [{ name = "Adrien Ventugol", email = "ventugol.adrien@gmail.com" }]
@@ -8,7 +8,7 @@ requires-python = ">=3.12"
 dependencies = ["pillow>=10", "numpy>=1.26,<3"]
 
 [project.optional-dependencies]
-llm = ["llm<=1.0.0"]
+llm = ["llm @ https://github.com/ventugol-adrien/llm/releases/download/v0.3.0/llm-0.3.0-py3-none-any.whl"]
 cuda = [
     "torch==2.9.1+cu128",
     "torchvision==0.24.1+cu128",
@@ -27,7 +27,6 @@ conflicts = [[{ extra = "cuda" }, { extra = "rocm" }]]
 find-links = ["https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2/"]
 
 [tool.uv.sources]
-llm = { path = "../../llm", editable = true }
 torch = [{ index = "pytorch-cuda", extra = "cuda" }]
 torchvision = [{ index = "pytorch-cuda", extra = "cuda" }]
 

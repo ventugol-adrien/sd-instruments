@@ -193,10 +193,13 @@ wheels = [
 [[package]]
 name = "llm"
 version = "0.3.0"
-source = { editable = "../../llm" }
+source = { url = "https://github.com/ventugol-adrien/llm/releases/download/v0.3.0/llm-0.3.0-py3-none-any.whl" }
 dependencies = [
     { name = "httpx" },
     { name = "pyyaml" },
+]
+wheels = [
+    { url = "https://github.com/ventugol-adrien/llm/releases/download/v0.3.0/llm-0.3.0-py3-none-any.whl", hash = "sha256:7df2c8a8bee0095fc5b5ed9a90cd7c00d71043f9634cc95b244047fb4d1da274" },
 ]
 
 [package.metadata]
@@ -1016,7 +1019,7 @@ wheels = [
 
 [[package]]
 name = "sd-instruments"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "numpy" },
@@ -1042,7 +1045,7 @@ rocm = [
 
 [package.metadata]
 requires-dist = [
-    { name = "llm", marker = "extra == 'llm'", editable = "../../llm" },
+    { name = "llm", marker = "extra == 'llm'", url = "https://github.com/ventugol-adrien/llm/releases/download/v0.3.0/llm-0.3.0-py3-none-any.whl" },
     { name = "numpy", specifier = ">=1.26,<3" },
     { name = "pillow", specifier = ">=10" },
     { name = "torch", marker = "extra == 'cuda'", specifier = "==2.9.1+cu128", index = "https://download.pytorch.org/whl/cu128", conflict = { package = "sd-instruments", extra = "cuda" } },
